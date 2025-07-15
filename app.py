@@ -24,6 +24,7 @@ from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
 from email.mime.application import MIMEApplication
+from reportlab.lib.utils import ImageReader
 # from openpyxl import Workbook
 
 track_in_datetime = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -54,8 +55,7 @@ from io import BytesIO
 from flask_cors import CORS
 from flask import Flask, render_template, request, redirect, url_for, send_from_directory, abort
 from flask import request, jsonify, current_app
-from reportlab.lib.utils import ImageReader
-
+from reportlab.lib.enums import TA_LEFT
 app = Flask(__name__, template_folder="template")
 app.secret_key = 'your_secret_key'
 CORS(app)  # ✅ Add this to fix "Failed to fetch" due to CORS
@@ -330,8 +330,7 @@ def send_email_message(email_message):
         smtp.starttls()
         smtp.login("890f96001@smtp-brevo.com", "mWzrB5DE746Q0txS")
         smtp.send_message(email_message)
-
-
+        
 @app.route("/api/submit-itasset", methods=["POST"])
 def submit_it_asset():
     try:
@@ -346,6 +345,7 @@ def submit_it_asset():
         doc_no = data.get("doc_no", "N/A")
         rev_no = data.get("rev_no", "N/A")
         selected_items = data.get("selected_items", [])
+        other_items = data.get("other_items", "")
         approver_requested_by = data.get("approver_requested_by", "")
         approver_hod = data.get("approver_hod", "Need Approval")
         approver_it_manager = data.get("approver_it_manager", "Need Approval")
@@ -356,8 +356,8 @@ def submit_it_asset():
             return jsonify({"error": "Invalid email format"}), 400
 
         department_emails = {
-            "IT": ["rohan.paul@suchisemicon.com", "kajal.singh@suchisemicon.com"],
-            "Quality": ["qualityhod@example.com"],
+            "IT":  ["kajal.singh@suchisemicon.com"],
+            "Quality": ["kajal.singh@suchisemicon.com"],
             "EOL": ["eolhod@example.com"],
             "FOL": ["folhod@example.com"],
             "Finance": ["financehod@example.com"],
@@ -367,102 +367,160 @@ def submit_it_asset():
             "Procurement": ["procurementhod@example.com"]
         }
 
-        recipients = list(set(to_emails + department_emails.get(department, [])))
+        hod_recipients = list(set(to_emails + department_emails.get(department, [])))
+        it_manager_email = "singh.mahi.singh2025@gmail.com"
 
-        # Save to DB
         with get_db_connection() as conn:
             cursor = conn.cursor()
+            selected_items_json = json.dumps(selected_items)
             cursor.execute("""
                 INSERT INTO ITAsset (
                     employee_name, department, requested_date, approved_date,
-                    doc_no, rev_no, selected_items,
+                    doc_no, rev_no, selected_items, other_items,
                     approver_requested_by, approver_hod, approver_it_manager,
                     created_at
                 ) 
                 OUTPUT INSERTED.id
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 employee_name, department, requested_date, approved_date,
-                doc_no, rev_no, json.dumps(selected_items),
+                doc_no, rev_no, selected_items_json, other_items,
                 approver_requested_by, approver_hod, approver_it_manager,
                 created_at
             ))
             record_id = cursor.fetchone()[0]
             conn.commit()
 
-        # Generate PDF
+            cursor.execute("SELECT selected_items FROM ITAsset WHERE id = ?", (record_id,))
+            selected_items_from_db = cursor.fetchone()[0]
+            selected_items = json.loads(selected_items_from_db) if selected_items_from_db else []
+
+        item_table_data = [[
+            Paragraph("<b>Item Name</b>", getSampleStyleSheet()['Normal']),
+            Paragraph("<b>Quantity</b>", getSampleStyleSheet()['Normal']),
+            Paragraph("<b>Description</b>", getSampleStyleSheet()['Normal'])
+        ]]
+
+        if isinstance(selected_items, list):
+            for item in selected_items:
+                if isinstance(item, dict):
+                    item_name = str(item.get('item') or item.get('name') or item.get('item_name') or 'N/A').strip()
+                    item_qty = str(item.get('qty') or item.get('quantity') or 'N/A').strip()
+                    item_desc = str(item.get('description') or item.get('desc') or 'N/A').strip()
+                    item_table_data.append([
+                        Paragraph(item_name, getSampleStyleSheet()['Normal']),
+                        Paragraph(item_qty, getSampleStyleSheet()['Normal']),
+                        Paragraph(item_desc, getSampleStyleSheet()['Normal'])
+                    ])
+
+
         pdf_buffer = io.BytesIO()
-        c = canvas.Canvas(pdf_buffer, pagesize=letter)
-        c.drawString(100, 750, "IT Asset Request Form")
-        c.drawString(100, 730, f"Employee: {employee_name}")
-        c.drawString(100, 715, f"Department: {department}")
-        c.drawString(100, 700, f"Requested Date: {requested_date}")
-        c.drawString(100, 685, f"Approved Date: {approved_date}")
-        c.drawString(100, 670, f"Doc No: {doc_no}")
-        c.drawString(100, 655, f"Rev No: {rev_no}")
-        c.drawString(100, 640, f"Requested By: {approver_requested_by}")
-        c.drawString(100, 625, f"HOD Approval: {approver_hod}")
-        c.drawString(100, 610, f"IT Manager Approval: {approver_it_manager}")
-        c.drawString(100, 590, f"Items:{selected_items}")
-        y = 575
-        for item in selected_items:
-            if isinstance(item, dict):
-                c.drawString(120, y, f"- {item.get('item', '')}: {item.get('qty', '')}")
-            else:
-                c.drawString(120, y, f"- {item}")
-            y -= 15
-        c.drawString(100, y - 10, f"Submitted At: {created_at}")
-        c.save()
+        doc = SimpleDocTemplate(pdf_buffer, pagesize=letter, rightMargin=30, leftMargin=30, topMargin=40, bottomMargin=30)
+        styles = getSampleStyleSheet()
+
+        title_style = ParagraphStyle('TitleStyle', parent=styles['Heading1'], textColor=colors.white, backColor=colors.darkblue, alignment=1, fontSize=16, spaceAfter=20)
+        header_style = ParagraphStyle('HeaderStyle', parent=styles['Normal'], fontSize=12, textColor=colors.black, spaceAfter=6)
+        value_style = ParagraphStyle('ValueStyle', parent=styles['Normal'], fontSize=11, spaceAfter=10)
+
+        data_table = [
+            [Paragraph('<b>Employee:</b>', header_style), Paragraph(employee_name or '', value_style)],
+            [Paragraph('<b>Department:</b>', header_style), Paragraph(department or '', value_style)],
+            [Paragraph('<b>Requested Date:</b>', header_style), Paragraph(requested_date or '', value_style)],
+            [Paragraph('<b>Approved Date:</b>', header_style), Paragraph(approved_date or '', value_style)],
+            [Paragraph('<b>Doc No:</b>', header_style), Paragraph(doc_no or '', value_style)],
+            [Paragraph('<b>Rev No:</b>', header_style), Paragraph(rev_no or '', value_style)],
+            [Paragraph('<b>Requested By:</b>', header_style), Paragraph(approver_requested_by or '', value_style)],
+            [Paragraph('<b>Other Items:</b>', header_style), Paragraph(other_items or '', value_style)],
+            [Paragraph('<b>Created At:</b>', header_style), Paragraph(created_at or '', value_style)]
+        ]
+
+        table = Table(data_table, colWidths=[130, 400])
+        table.setStyle(TableStyle([
+            ('BOX', (0,0), (-1,-1), 1, colors.black),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
+            ('VALIGN', (0,0), (-1,-1), 'TOP'),
+            ('BACKGROUND', (0,0), (0,-1), colors.lightgrey),
+        ]))
+
+        item_table = Table(item_table_data, colWidths=[200, 100, 230])
+        item_table.setStyle(TableStyle([
+            ('BOX', (0,0), (-1,-1), 1, colors.black),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
+            ('BACKGROUND', (0,0), (0,0), colors.lightgrey),
+            ('VALIGN', (0,0), (-1,-1), 'TOP')
+        ]))
+
+        elements = [Paragraph("IT Asset Request Form", title_style), Spacer(1, 12), table, Spacer(1, 12), Paragraph('<b>Selected Items:</b>', header_style), item_table]
+        doc.build(elements)
         pdf_buffer.seek(0)
 
-        # Email links (just 2 buttons now)
         base_url = "http://127.0.0.1:5000"
-        approve_link = f"{base_url}/api/itasset-approval?id={record_id}&action=approve"
-        reject_link = f"{base_url}/api/itasset-approval?id={record_id}&action=reject"
+        hod_approve_link = f"{base_url}/api/itasset-approval?id={record_id}&action=approve&role=hod"
+        hod_reject_link = f"{base_url}/api/itasset-approval?id={record_id}&action=reject&role=hod"
+        it_approve_link = f"{base_url}/api/itasset-approval?id={record_id}&action=approve&role=it"
+        it_reject_link = f"{base_url}/api/itasset-approval?id={record_id}&action=reject&role=it"
 
-        # Use the record_id for the request number
-        request_no = record_id  # Set the request number to the record ID
+        hod_body = f"""
+        <html>
+          <body>
+            <p>Dear HOD,</p>
+            <p>A new IT Asset Requisition has been submitted for your approval.</p>
+            <p><strong>Employee:</strong> {employee_name}<br>
+               <strong>Department:</strong> {department}<br>
+               <strong>Doc No:</strong> {doc_no}<br>
+               <strong>Rev No:</strong> {rev_no}</p>
+            <p>
+              <a href="{hod_approve_link}" style="background-color:#28a745;color:white;padding:10px 20px;text-decoration:none;">✅ Approve</a>
+              &nbsp;
+              <a href="{hod_reject_link}" style="background-color:#dc3545;color:white;padding:10px 20px;text-decoration:none;">❌ Reject</a>
+            </p>
+            <p>Regards,<br>IT Asset System</p>
+          </body>
+        </html>
+        """
 
-        html_body = f"""
-<html>
-  <body>
-    <p>Dear Approver,</p>
-    <p>A new IT Asset Requisition has been submitted. Please review the request below:</p>
-    <table style="font-family: sans-serif;">
-      <tr><td><strong>👤 Employee:</strong></td><td>{employee_name}</td></tr>
-      <tr><td><strong>🏢 Department:</strong></td><td>{department}</td></tr>
-      <tr><td><strong>📄 Doc No:</strong></td><td>{doc_no}</td></tr>
-      <tr><td><strong>🔁 Rev No:</strong></td><td>{rev_no}</td></tr>
-    </table>
+        it_body = f"""
+        <html>
+          <body>
+            <p>Dear IT Manager,</p>
+            <p>A new IT Asset Requisition has been submitted and awaits your review.</p>
+            <p><strong>Employee:</strong> {employee_name}<br>
+               <strong>Department:</strong> {department}<br>
+               <strong>Doc No:</strong> {doc_no}<br>
+               <strong>Rev No:</strong> {rev_no}</p>
+            <p>
+              <a href="{it_approve_link}" style="background-color:#28a745;color:white;padding:10px 20px;text-decoration:none;">✅ Approve</a>
+              &nbsp;
+              <a href="{it_reject_link}" style="background-color:#dc3545;color:white;padding:10px 20px;text-decoration:none;">❌ Reject</a>
+            </p>
+            <p>Regards,<br>IT Asset System</p>
+          </body>
+        </html>
+        """
 
-    <hr>
-    <p>
-      <a href="{approve_link}" style="background-color: #28a745; padding: 10px 20px; color: white; text-decoration: none;">✅ Approve</a>
-      &nbsp;
-      <a href="{reject_link}" style="background-color: #dc3545; padding: 10px 20px; color: white; text-decoration: none;">❌ Reject</a>
-    </p>
-
-    <hr>
-    <p>The PDF form is attached for your reference.</p>
-    <p>Regards,<br>IT Asset System</p>
-  </body>
-</html>
-"""
-
-        email_message = build_html_email(
-            subject=f"Approval Needed - Purchase Requisition #{request_no}",
-            html_body=html_body,
-            to_emails=recipients,
+        send_email_message(build_html_email(
+            subject=f"Approval Needed - IT Asset #{record_id}",
+            html_body=hod_body,
+            to_emails=hod_recipients,
             attachment=pdf_buffer,
-            filename=f"PurchaseReq_{request_no}.pdf"
-        )
-        send_email_message(email_message)
+            filename=f"ITAsset_{record_id}.pdf"
+        ))
+
+        send_email_message(build_html_email(
+            subject=f"IT Manager Approval Needed - IT Asset #{record_id}",
+            html_body=it_body,
+            to_emails=[it_manager_email],
+            attachment=pdf_buffer,
+            filename=f"ITAsset_{record_id}.pdf"
+        ))
 
         return jsonify({"message": "IT Asset submitted and email sent successfully!"}), 200
 
     except Exception as e:
         print("Submit IT Asset Error:", traceback.format_exc())
         return jsonify({"error": str(e)}), 500
+
+
 
 
 
@@ -490,11 +548,21 @@ def itasset_approval():
 
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(f"UPDATE ITAsset SET {column} = ? WHERE id = ?", (status, asset_id))
+
+            if role == "it":
+                approved_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                cursor.execute(f"""
+                    UPDATE ITAsset 
+                    SET {column} = ?, approval_status = ?, approved_date = ?
+                    WHERE id = ?
+                """, (status, status, approved_date, asset_id))
+            else:
+                cursor.execute(f"UPDATE ITAsset SET {column} = ? WHERE id = ?", (status, asset_id))
+
             conn.commit()
 
-        # 🔁 Redirect to success page
-        return redirect("http://127.0.0.1:5000/approval-success")
+        # ✅ Pass action to success page for accurate message
+        return redirect(f"http://127.0.0.1:5000/approval-success?action={action}")
 
     except Exception as e:
         return f"Error updating approval: {e}", 500
@@ -505,8 +573,13 @@ def itasset_approval():
 
 @app.route("/approval-success")
 def approval_success():
-    return "<h3>✅ Approval action completed successfully! You may now close this tab.</h3>"
-
+    action = request.args.get("action", "")
+    if action == "approve":
+        return "<h3>✅ Approved successfully! You may now close this tab.</h3>"
+    elif action == "reject":
+        return "<h3>❌ Rejected successfully! You may now close this tab.</h3>"
+    else:
+        return "<h3>⚠️ Action completed. You may now close this tab.</h3>"
 
 
 
@@ -812,6 +885,9 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)  # Ensure upload directory exists
 # sys.stdout.reconfigure(encoding="utf-8")
 
 
+@app.route("/uploads/form_uploads/<filename>")
+def serve_uploaded_form_file(filename):
+    return send_from_directory(os.path.join(UPLOAD_FOLDER, 'form_uploads'), filename)
 
 
 
@@ -1332,82 +1408,13 @@ def submit_rfq():
         conn.commit()
         return jsonify({"status": "success", "message": "RFQ submitted successfully."}), 200
 
+
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
 
 
-
-
-
-
-
-# # # === Route 1: Export to Excel ===
-# @app.route('/export-to-excel', methods=['POST'])
-# def export_to_excel():
-#     try:
-#         data = request.get_json()
-
-#         # Load Excel template
-#         template_path = os.path.join(os.path.dirname(__file__), 'quotation_template.xlsx')
-#         if not os.path.exists(template_path):
-#             return jsonify({"status": "error", "message": "Template not found"}), 500
-
-#         wb = load_workbook(template_path)
-#         ws = wb.active
-
-#         # Fill header
-#         ws['C4'] = data.get('documentNo', '')
-#         ws['C5'] = data.get('companyName', '')
-#         ws['C6'] = data.get('address', '')
-#         ws['C7'] = data.get('representative', '')
-#         ws['C8'] = data.get('contactNo', '')
-#         ws['C9'] = data.get('gstin', '')
-
-#         # Fill items
-#         start_row = 13
-#         for i, item in enumerate(data.get('items', [])):
-#             row = start_row + i
-#             ws.cell(row=row, column=1, value=item.get('item'))
-#             ws.cell(row=row, column=2, value=item.get('description'))
-#             ws.cell(row=row, column=3, value=item.get('qty'))
-#             ws.cell(row=row, column=4, value=item.get('unit'))
-#             ws.cell(row=row, column=5, value=item.get('price'))
-#             ws.cell(row=row, column=6, value=item.get('total'))
-
-#         # Footer
-#         footer_row = start_row + len(data.get('items', [])) + 2
-#         ws[f'E{footer_row}'] = "Subtotal"
-#         ws[f'F{footer_row}'] = data.get('subtotal', '')
-#         ws[f'E{footer_row+1}'] = "GST 18%"
-#         ws[f'F{footer_row+1}'] = data.get('gst', '')
-#         ws[f'E{footer_row+2}'] = "Shipping"
-#         ws[f'F{footer_row+2}'] = data.get('shipping', '')
-#         ws[f'E{footer_row+3}'] = "Total"
-#         ws[f'F{footer_row+3}'] = data.get('total', '')
-#         ws[f'B{footer_row+5}'] = "Comments or Special Instructions:"
-#         ws[f'B{footer_row+6}'] = data.get('comments', '')
-
-#         # Save and open
-#         output_filename = "quotation_current.xlsx"
-#         output_path = os.path.join(os.getcwd(), output_filename)
-#         wb.save(output_path)
-
-#         # Open file
-#         if platform.system() == 'Windows':
-#             os.startfile(output_path)
-#         elif platform.system() == 'Darwin':
-#             subprocess.call(['open', output_path])
-#         else:
-#             subprocess.call(['xdg-open', output_path])
-
-#         return jsonify({"status": "success", "message": "Excel opened"}), 200
-
-#     except Exception as e:
-#         return jsonify({"status": "error", "message": str(e)}), 500
-
-# === Route 2: Export to PDF ===
 
 
 upload_dir = os.path.join(os.getcwd(), "uploads")
@@ -1585,10 +1592,160 @@ def serve_pdf(filename):
     except Exception as e:
         return jsonify({"status": "fail", "message": str(e)}), 404
 
-# @app.route('/pdf/<filename>')
-# def serve_pdf(filename):
-#     return send_from_directory("generated_pdfs", filename)
 
+
+
+
+
+
+
+
+
+
+
+
+
+# === Route 1: Export to Excel ===
+# @app.route('/export-to-excel', methods=['POST'])
+# def export_to_excel():
+#     try:
+#         data = request.get_json()
+
+#         # Load Excel template
+#         template_path = os.path.join(os.path.dirname(__file__), 'quotation_template.xlsx')
+#         if not os.path.exists(template_path):
+#             return jsonify({"status": "error", "message": "Template not found"}), 500
+
+#         wb = load_workbook(template_path)
+#         ws = wb.active
+
+#         # Fill header
+#         ws['C4'] = data.get('documentNo', '')
+#         ws['C5'] = data.get('companyName', '')
+#         ws['C6'] = data.get('address', '')
+#         ws['C7'] = data.get('representative', '')
+#         ws['C8'] = data.get('contactNo', '')
+#         ws['C9'] = data.get('gstin', '')
+
+#         # Fill items
+#         start_row = 13
+#         for i, item in enumerate(data.get('items', [])):
+#             row = start_row + i
+#             ws.cell(row=row, column=1, value=item.get('item'))
+#             ws.cell(row=row, column=2, value=item.get('description'))
+#             ws.cell(row=row, column=3, value=item.get('qty'))
+#             ws.cell(row=row, column=4, value=item.get('unit'))
+#             ws.cell(row=row, column=5, value=item.get('price'))
+#             ws.cell(row=row, column=6, value=item.get('total'))
+
+#         # Footer
+#         footer_row = start_row + len(data.get('items', [])) + 2
+#         ws[f'E{footer_row}'] = "Subtotal"
+#         ws[f'F{footer_row}'] = data.get('subtotal', '')
+#         ws[f'E{footer_row+1}'] = "GST 18%"
+#         ws[f'F{footer_row+1}'] = data.get('gst', '')
+#         ws[f'E{footer_row+2}'] = "Shipping"
+#         ws[f'F{footer_row+2}'] = data.get('shipping', '')
+#         ws[f'E{footer_row+3}'] = "Total"
+#         ws[f'F{footer_row+3}'] = data.get('total', '')
+#         ws[f'B{footer_row+5}'] = "Comments or Special Instructions:"
+#         ws[f'B{footer_row+6}'] = data.get('comments', '')
+
+#         # Save and open
+#         output_filename = "quotation_current.xlsx"
+#         output_path = os.path.join(os.getcwd(), output_filename)
+#         wb.save(output_path)
+
+#         # Open file
+#         if platform.system() == 'Windows':
+#             os.startfile(output_path)
+#         elif platform.system() == 'Darwin':
+#             subprocess.call(['open', output_path])
+#         else:
+#             subprocess.call(['xdg-open', output_path])
+
+#         return jsonify({"status": "success", "message": "Excel opened"}), 200
+
+#     except Exception as e:
+#         return jsonify({"status": "error", "message": str(e)}), 500
+
+# # === Route 2: Export to PDF ===
+# @app.route('/export-to-pdf', methods=['POST'])
+# def export_to_pdf():
+#     try:
+#         data = request.get_json()
+
+#         # Create PDF
+#         pdf = FPDF()
+#         pdf.add_page()
+#         pdf.set_font("Arial", size=12)
+
+#         pdf.cell(200, 10, txt="Request for Quotation", ln=True, align='C')
+#         pdf.ln(10)
+
+#         pdf.cell(200, 10, txt=f"Document No: {data.get('documentNo', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Company Name: {data.get('companyName', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Address: {data.get('address', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Representative: {data.get('representative', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Contact No: {data.get('contactNo', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"GSTIN: {data.get('gstin', '')}", ln=True)
+
+#         pdf.ln(10)
+#         pdf.cell(40, 10, "Item", 1)
+#         pdf.cell(60, 10, "Description", 1)
+#         pdf.cell(20, 10, "Qty", 1)
+#         pdf.cell(20, 10, "Unit", 1)
+#         pdf.cell(25, 10, "Price", 1)
+#         pdf.cell(25, 10, "Total", 1)
+#         pdf.ln()
+
+#         for item in data.get('items', []):
+#             pdf.cell(40, 10, str(item.get('item', '')), 1)
+#             pdf.cell(60, 10, str(item.get('description', '')), 1)
+#             pdf.cell(20, 10, str(item.get('qty', '')), 1)
+#             pdf.cell(20, 10, str(item.get('unit', '')), 1)
+#             pdf.cell(25, 10, str(item.get('price', '')), 1)
+#             pdf.cell(25, 10, str(item.get('total', '')), 1)
+#             pdf.ln()
+
+#         pdf.ln(10)
+#         pdf.cell(200, 10, txt=f"Subtotal: {data.get('subtotal', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"GST 18%: {data.get('gst', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Shipping: {data.get('shipping', '')}", ln=True)
+#         pdf.cell(200, 10, txt=f"Total: {data.get('total', '')}", ln=True)
+
+#         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+#         pdf_filename = f"quotation_{timestamp}.pdf"
+#         pdf_path = os.path.join(os.getcwd(), pdf_filename)
+#         pdf.output(pdf_path)
+
+#         # Save to history
+#         history_path = os.path.join(os.getcwd(), "quotation_history.json")
+#         if os.path.exists(history_path):
+#             with open(history_path, "r") as f:
+#                 history = json.load(f)
+#         else:
+#             history = []
+
+#         history.append({
+#             "filename": pdf_filename,
+#             "datetime": timestamp,
+#             "companyName": data.get('companyName', ''),
+#             "total": data.get('total', '')
+#         })
+
+#         with open(history_path, "w") as f:
+#             json.dump(history, f, indent=2)
+
+#         # After PDF generated - Reset Excel
+#         template_path = os.path.join(os.path.dirname(__file__), 'quotation_template.xlsx')
+#         wb = load_workbook(template_path)
+#         wb.save(os.path.join(os.getcwd(), "quotation_current.xlsx"))
+
+#         return jsonify({"status": "success", "filename": pdf_filename}), 200
+
+#     except Exception as e:
+#         return jsonify({"status": "error", "message": str(e)}), 500
 
 # # === Route 3: Quotation History ===
 # @app.route('/quotation-history', methods=['GET'])
@@ -1610,9 +1767,111 @@ def serve_pdf(filename):
 # def serve_pdf(filename):
 #     return send_from_directory(os.getcwd(), filename)
 
+ 
+@app.route('/quotation-masterlist')
+def quotation_masterlist():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
 
- 
- 
+        query = """
+        SELECT 
+            Id,
+            DocumentNo,
+            CompanyName,
+            Address,
+            Representative,
+            ContactNo,
+            GSTIN,
+            Subtotal,
+            GST,
+            Shipping,
+            Total,
+            Comments,
+            CreatedAt
+        FROM EPS.dbo.RequestForQuotation
+        ORDER BY CreatedAt DESC
+        """
+
+        cursor.execute(query)
+        columns = [desc[0] for desc in cursor.description]
+        quotations = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+        return render_template('quotation_masterlist.html', quotations=quotations)
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return "Failed to load quotation masterlist", 500
+
+    finally:
+        if 'cursor' in locals(): cursor.close()
+        if 'conn' in locals(): conn.close()
+
+@app.route('/quotation/<int:quotation_id>')
+def view_quotation_details(quotation_id):
+    try:
+        print("Requested quotation ID:", quotation_id)
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT 
+                Id,
+                DocumentNo,
+                CompanyName,
+                Address,
+                Representative,
+                ContactNo,
+                GSTIN,
+                Subtotal,
+                GST,
+                Shipping,
+                Total,
+                Comments,
+                FormData,
+                CreatedAt
+            FROM EPS.dbo.RequestForQuotation
+            WHERE Id = ?
+        """, (quotation_id,))
+        
+        row = cursor.fetchone()
+        if not row:
+            return "Quotation not found", 404
+
+        print("Fetched row:", row)
+
+        columns = [desc[0] for desc in cursor.description]
+        quotation = dict(zip(columns, row))
+
+        items = []
+        form_data_raw = quotation.get("FormData")
+        print("Raw FormData:", form_data_raw)
+
+        try:
+            if form_data_raw:
+                form_data = json.loads(form_data_raw)
+                if isinstance(form_data, dict):
+                    items = form_data.get("items", [])
+                elif isinstance(form_data, list):
+                    items = form_data
+        except Exception as e:
+            print("Error parsing FormData:", e)
+            items = []
+
+        return render_template('quotation_details.html', quotation=quotation, items=items)
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return "Error loading quotation details", 500
+
+    finally:
+        if 'cursor' in locals(): cursor.close()
+        if 'conn' in locals(): conn.close()
+
+
+
 
 # Route to submit purchase order
 @app.route('/submit_purchase_order', methods=['POST'])
@@ -1700,7 +1959,6 @@ def submit_purchase_order():
         if 'conn' in locals():
             conn.close()
 
-
 @app.route('/download_purchase_order', methods=['POST'])
 def download_purchase_order():
     try:
@@ -1741,7 +1999,7 @@ def download_purchase_order():
             ["DATE:", data.get('DateCreated', '')],
             ["PO #:", data.get('PoNumber', '')],
             ["Quotation No:", Paragraph(data.get('QuotationNo', ''), normal)]
-        ], colWidths=[60, 95], style=[('GRID', (0, 0), (-1, -1), 0.5, colors.black)])
+        ], colWidths=[68, 93], style=[('GRID', (0, 0), (-1, -1), 0.5, colors.black)])
 
         company_row = Table([[
             logo,
@@ -1925,9 +2183,71 @@ def download_purchase_order():
         traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
+@app.route('/purchase-order-masterlist', methods=['GET'])
+def purchase_order_masterlist():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        query = """
+        SELECT 
+            Id, 
+            DocumentNo, 
+            PoNumber, 
+            QuotationNo, 
+            DateCreated, 
+            Vendor, 
+            Total
+        FROM PurchaseOrders
+        ORDER BY DateCreated DESC
+        """
+
+        cursor.execute(query)
+        columns = [column[0] for column in cursor.description]
+        results = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+        return render_template('purchase_order_masterlist.html', purchase_orders=results)
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': 'Failed to fetch purchase order masterlist', 'details': str(e)}), 500
+
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
+
+
+@app.route('/purchase-order/<int:po_id>')
+def view_purchase_order(po_id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM PurchaseOrders WHERE Id = ?", (po_id,))
+        row = cursor.fetchone()
+        if not row:
+            return "Purchase Order not found", 404
+
+        columns = [desc[0] for desc in cursor.description]
+        po_data = dict(zip(columns, row))
+        items = json.loads(po_data.get("Items", "[]"))
+
+        return render_template('purchase_order_details.html', po=po_data, items=items)
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return "Internal Server Error", 500
+
+    finally:
+        if 'cursor' in locals(): cursor.close()
+        if 'conn' in locals(): conn.close()
 
 
 
+     
 
 @app.route('/supplierdashboard')
 def supplierdashboard():
@@ -2751,17 +3071,15 @@ def vendor_details(vendor_id):
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        # Fetch vendor data by ID
-        cursor.execute("SELECT * FROM ApprovedVendors WHERE Id = ?", (vendor_id,))
+        # Use correct column name: VendorID
+        cursor.execute("SELECT * FROM ApprovedVendors WHERE VendorID = ?", (vendor_id,))
         row = cursor.fetchone()
         if not row:
             return "Vendor not found", 404
 
-        # Get column names and zip with data
         columns = [col[0] for col in cursor.description]
         data = dict(zip(columns, row))
 
-        # Pass data to the template as 'vendor'
         return render_template('Approve_vendor_detail.html', vendor=data)
 
     except Exception as e:
@@ -2770,6 +3088,7 @@ def vendor_details(vendor_id):
 
     finally:
         conn.close()
+
 
 
 
@@ -2826,6 +3145,640 @@ def get_latest_pr_id():
     except Exception as e:
         print("Server error:", e)
         return jsonify({'error': str(e)}), 500
+
+
+
+
+
+
+@app.route('/newwire_iqa_COC')
+def newwire_iqa_COC():
+    return render_template("newwire_iqa_COC.html")
+
+@app.route('/moldcompound_iqa_COC')
+def moldcompound_iqa_COC():
+    return render_template("moldcompound_iqa_COC.html")
+
+@app.route('/Epoxy_iqa_COC')
+def Epoxy_iqa_COC():
+    return render_template("Epoxy_iqa_COC.html")
+
+@app.route('/leadframe_fai')
+def leadframe_fai():
+    return render_template("leadframe_fai.html") 
+
+@app.route('/leadframe_lot')
+def leadframe_lot():
+    return render_template("leadframe_lot.html")        
+
+
+
+
+
+@app.route('/submit-newwire-iqa-coc', methods=['POST'])
+def submit_newwire_iqa_coc():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Get all rows as lists from the form
+        lot_numbers = request.form.getlist('lot_number[]')
+        qtys = request.form.getlist('qty[]')
+        part_numbers = request.form.getlist('part_number[]')
+        material_types = request.form.getlist('material_type[]')
+        suppliers = request.form.getlist('supplier[]')
+        dates = request.form.getlist('date_inspected[]')
+        inspectors = request.form.getlist('inspector[]')
+        results = request.form.getlist('results[]')
+
+        row_count = len(lot_numbers)
+
+        for i in range(row_count):
+            if not lot_numbers[i].strip() and not part_numbers[i].strip():
+                continue  # Skip blank rows
+
+            # Trim and sanitize all fields
+            lot = lot_numbers[i].strip()
+            qty = qtys[i].strip()             # ✅ keep as string
+            part = part_numbers[i].strip()
+            material = material_types[i].strip()
+            supplier = suppliers[i].strip()
+            date = dates[i].strip() if dates[i] else None
+            inspector = inspectors[i].strip()
+            result = results[i].strip()
+
+            cursor.execute("""
+                INSERT INTO newwire_iqa_coc (
+                    lot_number, qty, part_number, material_type,
+                    supplier, date_inspected, iqa_inspector, coc_results
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                lot, qty, part, material, supplier, date, inspector, result
+            ))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({'message': '✅ Data submitted successfully'}), 200
+
+    except Exception as e:
+        print("❌ Submission error:", e)
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/Newwire-Iqa-masterlist')
+def Newwire_Iqa_masterlist():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT * FROM newwire_iqa_coc")
+        rows = cursor.fetchall()
+
+        conn.close()
+
+        return render_template('Newwire_Iqa_masterlist.html', data=rows)
+    except Exception as e:
+        print("❌ Error loading masterlist:", e)
+        return "An error occurred while loading the masterlist.", 500
+
+@app.route('/Newwire-iqa-coc-details/<int:id>')
+def Newwire_iqa_coc_details(id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, lot_number, qty, part_number, material_type,
+                   supplier, date_inspected, iqa_inspector, coc_results, submitted_at
+            FROM newwire_iqa_coc
+            WHERE id = ?
+        """, (id,))
+        
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            # Convert row to dict
+            columns = [column[0] for column in cursor.description]
+            row_dict = dict(zip(columns, row))
+            return render_template('Newwire_Iqa_details.html', row=row_dict)
+        else:
+            return "❌ Record not found", 404
+
+    except Exception as e:
+        print("❌ Error loading details:", e)
+        return "❌ Server error", 500
+
+       
+
+
+
+
+@app.route('/submit-Epoxy-iqa-coc', methods=['POST'])
+def submit_Epoxy_iqa_coc():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Get all rows as lists from the form
+        lot_numbers = request.form.getlist('lot_number[]')
+        qtys = request.form.getlist('qty[]')
+        part_numbers = request.form.getlist('part_number[]')
+        material_types = request.form.getlist('material_type[]')
+        suppliers = request.form.getlist('supplier[]')
+        dates = request.form.getlist('date_inspected[]')
+        inspectors = request.form.getlist('inspector[]')
+        results = request.form.getlist('results[]')
+
+        row_count = len(lot_numbers)
+
+        for i in range(row_count):
+            if not lot_numbers[i].strip() and not part_numbers[i].strip():
+                continue  # Skip blank rows
+
+            # Trim and sanitize all fields
+            lot = lot_numbers[i].strip()
+            qty = qtys[i].strip()             # ✅ keep as string
+            part = part_numbers[i].strip()
+            material = material_types[i].strip()
+            supplier = suppliers[i].strip()
+            date = dates[i].strip() if dates[i] else None
+            inspector = inspectors[i].strip()
+            result = results[i].strip()
+
+            cursor.execute("""
+                INSERT INTO Epoxy_iqa_coc (
+                    lot_number, qty, part_number, material_type,
+                    supplier, date_inspected, iqa_inspector, coc_results
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                lot, qty, part, material, supplier, date, inspector, result
+            ))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({'message': '✅ Data submitted successfully'}), 200
+
+    except Exception as e:
+        print("❌ Submission error:", e)
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/Epoxy-Iqa-masterlist')
+def Epoxy_Iqa_masterlist():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT * FROM Epoxy_iqa_coc ORDER BY Id ASC")
+        rows = cursor.fetchall()
+
+        conn.close()
+
+        return render_template('Epoxy_Iqa_masterlist.html', data=rows)
+    except Exception as e:
+        print("❌ Error loading masterlist:", e)
+        return "An error occurred while loading the masterlist.", 500
+
+
+@app.route('/epoxy-iqa-coc-details/<int:id>')
+def epoxy_iqa_coc_details(id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, lot_number, qty, part_number, material_type,
+                   supplier, date_inspected, iqa_inspector, coc_results, submitted_at
+            FROM Epoxy_iqa_coc
+            WHERE id = ?
+        """, (id,))
+        
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            # Convert row to dict
+            columns = [column[0] for column in cursor.description]
+            row_dict = dict(zip(columns, row))
+            return render_template('Epoxy_Iqa_details.html', row=row_dict)
+        else:
+            return "❌ Record not found", 404
+
+    except Exception as e:
+        print("❌ Error loading details:", e)
+        return "❌ Server error", 500
+
+
+
+
+
+@app.route('/submit-moldcompound-iqa-coc', methods=['POST'])
+def submit_moldcompound_iqa_coc():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Get all rows as lists from the form
+        lot_numbers = request.form.getlist('lot_number[]')
+        qtys = request.form.getlist('qty[]')
+        part_numbers = request.form.getlist('part_number[]')
+        material_types = request.form.getlist('material_type[]')
+        suppliers = request.form.getlist('supplier[]')
+        dates = request.form.getlist('date_inspected[]')
+        inspectors = request.form.getlist('inspector[]')
+        results = request.form.getlist('results[]')
+
+        row_count = len(lot_numbers)
+
+        for i in range(row_count):
+            if not lot_numbers[i].strip() and not part_numbers[i].strip():
+                continue  # Skip blank rows
+
+            # Trim and sanitize all fields
+            lot = lot_numbers[i].strip()
+            qty = qtys[i].strip()             # ✅ keep as string
+            part = part_numbers[i].strip()
+            material = material_types[i].strip()
+            supplier = suppliers[i].strip()
+            date = dates[i].strip() if dates[i] else None
+            inspector = inspectors[i].strip()
+            result = results[i].strip()
+
+            cursor.execute("""
+                INSERT INTO moldcompound_iqa_coc (
+                    lot_number, qty, part_number, material_type,
+                    supplier, date_inspected, iqa_inspector, coc_results
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                lot, qty, part, material, supplier, date, inspector, result
+            ))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({'message': '✅ Data submitted successfully'}), 200
+
+    except Exception as e:
+        print("❌ Submission error:", e)
+        return jsonify({'error': str(e)}), 500 
+
+@app.route('/Moldcompound-Iqa-masterlist')
+def Moldcompound_Iqa_masterlist():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT * FROM moldcompound_iqa_coc ORDER BY Id ASC")
+        rows = cursor.fetchall()
+
+        conn.close()
+
+        return render_template('Moldcompound_Iqa_masterlist.html', data=rows)
+    except Exception as e:
+        print("❌ Error loading masterlist:", e)
+        return "An error occurred while loading the masterlist.", 500
+
+@app.route('/moldcompound-iqa-coc-details/<int:id>')
+def moldcompound_iqa_coc_details(id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, lot_number, qty, part_number, material_type,
+                   supplier, date_inspected, iqa_inspector, coc_results, submitted_at
+            FROM moldcompound_iqa_coc
+            WHERE id = ?
+        """, (id,))
+        
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            # Convert row to dict
+            columns = [column[0] for column in cursor.description]
+            row_dict = dict(zip(columns, row))
+            return render_template('moldcompound_Iqa_details.html', row=row_dict)
+        else:
+            return "❌ Record not found", 404
+
+    except Exception as e:
+        print("❌ Error loading details:", e)
+        return "❌ Server error", 500
+
+              
+
+
+@app.route('/submit_leadframe_inspection', methods=['POST'])
+def submit_leadframe_inspection():
+    try:
+        form = request.form
+
+        # Top-level fields (14)
+        description = form.get("description")
+        date = form.get("date")
+        part_no = form.get("part_no")
+        doc_no = form.get("doc_no")
+        supplier = form.get("supplier")
+        inspected_by = form.get("inspected_by")
+        mfg_date = form.get("mfg_date")
+        exp_date = form.get("exp_date")
+        quantity = form.get("quantity")
+        do_no = form.get("do_no")
+        rev_no = form.get("rev_no")
+        sample_size = form.get("sample_size")
+        lot_no = form.get("lot_no")
+        inspection_date = form.get("inspection_date")
+
+        # Stamping dimension arrays (9 × 9)
+        param = form.getlist("param[]")
+        lsl = form.getlist("lsl[]")
+        usl = form.getlist("usl[]")
+        m1 = form.getlist("m1[]")
+        m2 = form.getlist("m2[]")
+        m3 = form.getlist("m3[]")
+        m4 = form.getlist("m4[]")
+        m5 = form.getlist("m5[]")
+        remark = form.getlist("remark[]")
+
+        # Visual inspection arrays (5 × 9) — USL added
+        vparam = form.getlist("visual_param[]")
+        vusl = form.getlist("visual_usl[]")         # ✅ Newly added
+        vspec = form.getlist("visual_spec[]")
+        vm1 = form.getlist("visual_m1[]")
+        vm2 = form.getlist("visual_m2[]")
+        vm3 = form.getlist("visual_m3[]")
+        vm4 = form.getlist("visual_m4[]")
+        vm5 = form.getlist("visual_m5[]")
+        vremark = form.getlist("visual_remark[]")
+
+        # Helper
+        def val(lst, i): return lst[i] if i < len(lst) else None
+
+        # Begin value list (140 total)
+        values = [
+            description, inspection_date, date, part_no, doc_no, supplier,
+            inspected_by, mfg_date, exp_date, quantity, do_no, rev_no,
+            sample_size, lot_no
+        ]
+
+        # Add stamping (9 × 9 = 81)
+        for i in range(9):
+            values.extend([
+                val(param, i), val(lsl, i), val(usl, i),
+                val(m1, i), val(m2, i), val(m3, i), val(m4, i), val(m5, i),
+                val(remark, i)
+            ])
+
+        # Add visual (5 × 9 = 45) — USL now included
+        for i in range(5):
+            values.extend([
+                val(vparam, i), val(vusl, i), val(vspec, i),
+                val(vm1, i), val(vm2, i), val(vm3, i), val(vm4, i), val(vm5, i),
+                val(vremark, i)
+            ])
+
+        # Build SQL with 140 placeholders
+        sql = f"""
+        INSERT INTO LeadframelotInspection (
+            Description, InspectionDate, Date, PartNo, DocumentNumber, Supplier,
+            InspectedBy, MfgDate, ExpDate, Quantity, DONumber, RevNo, SampleSize, LotNo,
+
+            Param1, Param1_LSL, Param1_USL, Param1_M1, Param1_M2, Param1_M3, Param1_M4, Param1_M5, Param1_Remark,
+            Param2, Param2_LSL, Param2_USL, Param2_M1, Param2_M2, Param2_M3, Param2_M4, Param2_M5, Param2_Remark,
+            Param3, Param3_LSL, Param3_USL, Param3_M1, Param3_M2, Param3_M3, Param3_M4, Param3_M5, Param3_Remark,
+            Param4, Param4_LSL, Param4_USL, Param4_M1, Param4_M2, Param4_M3, Param4_M4, Param4_M5, Param4_Remark,
+            Param5, Param5_LSL, Param5_USL, Param5_M1, Param5_M2, Param5_M3, Param5_M4, Param5_M5, Param5_Remark,
+            Param6, Param6_LSL, Param6_USL, Param6_M1, Param6_M2, Param6_M3, Param6_M4, Param6_M5, Param6_Remark,
+            Param7, Param7_LSL, Param7_USL, Param7_M1, Param7_M2, Param7_M3, Param7_M4, Param7_M5, Param7_Remark,
+            Param8, Param8_LSL, Param8_USL, Param8_M1, Param8_M2, Param8_M3, Param8_M4, Param8_M5, Param8_Remark,
+            Param9, Param9_LSL, Param9_USL, Param9_M1, Param9_M2, Param9_M3, Param9_M4, Param9_M5, Param9_Remark,
+
+            VisualParam1, VisualUSL1, VisualSpec1, VisualM1_1, VisualM2_1, VisualM3_1, VisualM4_1, VisualM5_1, VisualRemark1,
+            VisualParam2, VisualUSL2, VisualSpec2, VisualM1_2, VisualM2_2, VisualM3_2, VisualM4_2, VisualM5_2, VisualRemark2,
+            VisualParam3, VisualUSL3, VisualSpec3, VisualM1_3, VisualM2_3, VisualM3_3, VisualM4_3, VisualM5_3, VisualRemark3,
+            VisualParam4, VisualUSL4, VisualSpec4, VisualM1_4, VisualM2_4, VisualM3_4, VisualM4_4, VisualM5_4, VisualRemark4,
+            VisualParam5, VisualUSL5, VisualSpec5, VisualM1_5, VisualM2_5, VisualM3_5, VisualM4_5, VisualM5_5, VisualRemark5,
+
+            CreatedAt
+        ) VALUES (
+            {','.join(['?'] * 140)}, GETDATE()
+        )
+        """
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(sql, values)
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({"message": "Data submitted successfully"})
+
+    except Exception as e:
+        print("Error in submit_leadframe_inspection:", e)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/leadframeLot_masterlist')
+def leadframeLot_masterlist():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    # ✅ FIXED: Include schema (e.g., dbo) to prevent invalid object name error
+    cursor.execute("""
+        SELECT Id, PartNo, DocumentNumber, Supplier, LotNo,
+               SampleSize, InspectedBy, InspectionDate
+        FROM dbo.LeadframelotInspection
+        ORDER BY Id DESC
+    """)
+    
+    rows = cursor.fetchall()
+    conn.close()
+
+    return render_template('Leadframe_Lot_Iqa_masterlist.html', inspections=rows)
+
+@app.route('/leadframelot-details/<int:id>')
+def leadframelot_details(id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT * FROM LeadframelotInspection WHERE Id = ?", (id,))
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            # Convert result to dict
+            col_names = [column[0] for column in cursor.description]
+            item = dict(zip(col_names, row))
+            return render_template('leadframe_lot_details.html', item=item)
+        else:
+            return "No record found", 404
+
+    except Exception as e:
+        print("Error in leadframe_details route:", e)
+        return "Internal Server Error", 500
+
+
+
+@app.route('/submit_leadframeFAI_inspection', methods=['POST'])
+def submit_leadframeFAI_inspection():
+    try:
+        form = request.form
+
+        # Top-level fields (14)
+        description = form.get("description")
+        date = form.get("date")
+        part_no = form.get("part_no")
+        doc_no = form.get("doc_no")
+        supplier = form.get("supplier")
+        inspected_by = form.get("inspected_by")
+        mfg_date = form.get("mfg_date")
+        exp_date = form.get("exp_date")
+        quantity = form.get("quantity")
+        do_no = form.get("do_no")
+        rev_no = form.get("rev_no")
+        sample_size = form.get("sample_size")
+        lot_no = form.get("lot_no")
+        inspection_date = form.get("inspection_date")
+
+        # Stamping dimension arrays (9 rows × 9 fields)
+        param = form.getlist("param[]")
+        lsl = form.getlist("lsl[]")
+        usl = form.getlist("usl[]")
+        m1 = form.getlist("m1[]")
+        m2 = form.getlist("m2[]")
+        m3 = form.getlist("m3[]")
+        m4 = form.getlist("m4[]")
+        m5 = form.getlist("m5[]")
+        remark = form.getlist("remark[]")
+
+        # Visual inspection arrays (5 rows × 9 fields now)
+        vparam = form.getlist("visual_param[]")
+        vspec = form.getlist("visual_spec[]")
+        vusl = form.getlist("visual_usl[]")  # newly added
+        vm1 = form.getlist("visual_m1[]")
+        vm2 = form.getlist("visual_m2[]")
+        vm3 = form.getlist("visual_m3[]")
+        vm4 = form.getlist("visual_m4[]")
+        vm5 = form.getlist("visual_m5[]")
+        vremark = form.getlist("visual_remark[]")
+
+        def val(lst, i):
+            return lst[i] if i < len(lst) else None
+
+        values = [
+            description, inspection_date, date, part_no, doc_no, supplier,
+            inspected_by, mfg_date, exp_date, quantity, do_no, rev_no,
+            sample_size, lot_no
+        ]
+
+        # Param data
+        for i in range(9):
+            values.extend([
+                val(param, i), val(lsl, i), val(usl, i),
+                val(m1, i), val(m2, i), val(m3, i), val(m4, i), val(m5, i),
+                val(remark, i)
+            ])
+
+        # Visual data with USL added
+        for i in range(5):
+            values.extend([
+                val(vparam, i), val(vspec, i), val(vusl, i),
+                val(vm1, i), val(vm2, i), val(vm3, i), val(vm4, i), val(vm5, i),
+                val(vremark, i)
+            ])
+
+        sql = f"""
+        INSERT INTO LeadframeFAIInspection (
+            Description, InspectionDate, Date, PartNo, DocumentNumber, Supplier,
+            InspectedBy, MfgDate, ExpDate, Quantity, DONumber, RevNo, SampleSize, LotNo,
+
+            Param1, Param1_LSL, Param1_USL, Param1_M1, Param1_M2, Param1_M3, Param1_M4, Param1_M5, Param1_Remark,
+            Param2, Param2_LSL, Param2_USL, Param2_M1, Param2_M2, Param2_M3, Param2_M4, Param2_M5, Param2_Remark,
+            Param3, Param3_LSL, Param3_USL, Param3_M1, Param3_M2, Param3_M3, Param3_M4, Param3_M5, Param3_Remark,
+            Param4, Param4_LSL, Param4_USL, Param4_M1, Param4_M2, Param4_M3, Param4_M4, Param4_M5, Param4_Remark,
+            Param5, Param5_LSL, Param5_USL, Param5_M1, Param5_M2, Param5_M3, Param5_M4, Param5_M5, Param5_Remark,
+            Param6, Param6_LSL, Param6_USL, Param6_M1, Param6_M2, Param6_M3, Param6_M4, Param6_M5, Param6_Remark,
+            Param7, Param7_LSL, Param7_USL, Param7_M1, Param7_M2, Param7_M3, Param7_M4, Param7_M5, Param7_Remark,
+            Param8, Param8_LSL, Param8_USL, Param8_M1, Param8_M2, Param8_M3, Param8_M4, Param8_M5, Param8_Remark,
+            Param9, Param9_LSL, Param9_USL, Param9_M1, Param9_M2, Param9_M3, Param9_M4, Param9_M5, Param9_Remark,
+
+            VisualParam1, VisualSpec1, VisualUSL1, VisualM1_1, VisualM2_1, VisualM3_1, VisualM4_1, VisualM5_1, VisualRemark1,
+            VisualParam2, VisualSpec2, VisualUSL2, VisualM1_2, VisualM2_2, VisualM3_2, VisualM4_2, VisualM5_2, VisualRemark2,
+            VisualParam3, VisualSpec3, VisualUSL3, VisualM1_3, VisualM2_3, VisualM3_3, VisualM4_3, VisualM5_3, VisualRemark3,
+            VisualParam4, VisualSpec4, VisualUSL4, VisualM1_4, VisualM2_4, VisualM3_4, VisualM4_4, VisualM5_4, VisualRemark4,
+            VisualParam5, VisualSpec5, VisualUSL5, VisualM1_5, VisualM2_5, VisualM3_5, VisualM4_5, VisualM5_5, VisualRemark5,
+
+            CreatedAt
+        ) VALUES (
+            {','.join(['?'] * 140)}, GETDATE()
+        )
+        """
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(sql, values)
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({"message": "Data submitted successfully"})
+
+    except Exception as e:
+        print("Error in submit_leadframeFAI_inspection:", e)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/leadframeFai_masterlist')
+def leadframeFai_masterlist():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    # ✅ FIXED: Include schema (e.g., dbo) to prevent invalid object name error
+    cursor.execute("""
+        SELECT Id, PartNo, DocumentNumber, Supplier, LotNo,
+               SampleSize, InspectedBy, InspectionDate
+        FROM dbo.LeadframeFAIInspection
+        ORDER BY Id ASC
+    """)
+    
+    rows = cursor.fetchall()
+    conn.close()
+
+    return render_template('Leadframe_Fai_masterlist.html', inspections=rows)    
+
+
+@app.route('/leadframeFai-details/<int:id>')
+def leadframeFai_details(id):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT * FROM LeadframeFAIInspection WHERE Id = ?", (id,))
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            # Convert result to dict
+            col_names = [column[0] for column in cursor.description]
+            item = dict(zip(col_names, row))
+            return render_template('Leadframe_Fai_details.html', item=item)
+        else:
+            return "No record found", 404
+
+    except Exception as e:
+        print("Error in leadframeFai_details route:", e)
+        return "Internal Server Error", 500
+
+       
+
+
 
 
 if __name__ == '__main__':
